@@ -15,6 +15,9 @@ Commands:
     prompt   "You are a {{role}}." --var role=translator
                                         -> You are a translator. (missing variable is an error)
     redact   "call me at 13812345678"  -> call me at [PHONE] (--report for JSON + counts)
+    fit      "long text ..." --budget 100 -> head ... [truncated N tokens] ... tail
+                                        (--head-ratio 0.7 keeps more of the head;
+                                         --report for JSON + token counts)
 """
 
 import argparse
@@ -118,6 +121,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="print JSON with the scrubbed text and per-kind counts",
     )
 
+    p = sub.add_parser(
+        "fit",
+        help="truncate text to a token budget, keeping head and tail "
+        "with a ... [truncated N tokens] ... marker in the middle",
+    )
+    p.add_argument("text")
+    p.add_argument(
+        "--budget",
+        type=int,
+        default=1000,
+        help="max estimated tokens for the result (default 1000)",
+    )
+    p.add_argument(
+        "--head-ratio",
+        type=float,
+        default=0.5,
+        help="fraction of the post-marker room given to the head "
+        "(default 0.5)",
+    )
+    p.add_argument(
+        "--report",
+        action="store_true",
+        help="print JSON with the fitted text and token counts",
+    )
+
     return parser
 
 
@@ -200,6 +228,18 @@ def run(argv: list[str] | None = None) -> str:
                 llmtools.redact_report(args.text), ensure_ascii=False, indent=2
             )
         return llmtools.redact(args.text)
+    if args.command == "fit":
+        if args.report:
+            return json.dumps(
+                llmtools.fit_report(
+                    args.text, args.budget, head_ratio=args.head_ratio
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        return llmtools.fit_text(
+            args.text, args.budget, head_ratio=args.head_ratio
+        )
     raise AssertionError(f"unhandled command: {args.command}")
 
 

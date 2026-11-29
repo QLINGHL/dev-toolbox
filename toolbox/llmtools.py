@@ -35,6 +35,12 @@ Chinese mobile numbers, and API-key-shaped strings are replaced with
 conservative scrubber, not a validator: it does not check whether a
 key is real and never touches the network. ``redact_report`` does the
 same and also returns how many of each kind were found.
+
+``fit_text`` truncates a long text to a token budget so it fits a
+model's context window: it keeps the head and the tail, folds the
+middle away behind a ``... [truncated N tokens] ...`` marker, and
+never returns more tokens than the budget allows. ``fit_report``
+does the same and also returns the token counts.
 """
 
 import json
@@ -525,3 +531,184 @@ def redact(text: str) -> str:
     function for the exact rules. Non-string input raises TypeError.
     """
     return redact_report(text)["text"]
+
+
+# Atoms for fit_text(): whitespace runs, ASCII words, single CJK
+# characters, and single other characters. The atoms concatenate back
+# to the original text exactly, and the token estimate of a run of
+# atoms is the sum of the atoms' estimates (a word is never split
+# across two atoms, and neighbouring atoms never merge into a longer
+# word), so head/tail budgets can be counted atom by atom.
+_ATOM_RE = re.compile(
+    r"\s+|[A-Za-z0-9_]+|[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff"
+    r"\U00020000-\U0002ffff]|."
+)
+
+
+def _fit_marker(truncated_tokens: int) -> str:
+    return f"... [truncated {truncated_tokens} tokens] ..."
+
+
+def fit_report(text: str, budget: int, head_ratio: float = 0.5) -> dict:
+    """Truncate ``text`` to at most ``budget`` estimated tokens.
+
+    Returns ``{"text": <fitted text>, "original_tokens": n,
+    "fitted_tokens": m, "truncated_tokens": k, "truncated": bool}``,
+    where k is the number of tokens cut from the middle (the number
+    the marker reports) and m counts the kept head/tail plus the
+    marker itself, so m + k is original_tokens plus the marker cost.
+
+    Behaviour:
+      * If ``text`` already fits (``estimate_tokens(text) <= budget``),
+        it is returned unchanged, ``truncated`` is False and
+        ``truncated_tokens`` is 0.
+      * Otherwise the head and the tail are kept and the middle is
+        folded away behind a ``... [truncated N tokens] ...`` marker,
+        where N is the number of tokens cut from the middle. The head
+        gets ``head_ratio`` of the room left after the marker, the
+        tail gets the rest. Words are never split: truncation happens
+        at atom boundaries (ASCII words, single CJK characters,
+        single symbols), and the result is guaranteed to cost at most
+        ``budget`` estimated tokens -- the marker's own cost is counted
+        in the budget.
+      * An empty text fits any budget and is returned unchanged.
+
+    Args:
+        text: the text to fit.
+        budget: maximum estimated tokens for the result (see
+            :func:`estimate_tokens`). Must leave room for the marker
+            plus at least one token of head and one of tail when the
+            text needs truncating.
+        head_ratio: fraction of the post-marker room given to the
+            head (0 < head_ratio < 1, default 0.5).
+
+    Raises:
+        TypeError: if ``text`` is not a string, ``budget`` is not an
+            integer, or ``head_ratio`` is not a real number.
+        ValueError: if ``budget`` < 1, ``head_ratio`` is outside
+            (0, 1), or the budget is too small to hold the marker
+            plus a head and a tail token.
+    """
+    if not isinstance(text, str):
+        raise TypeError(f"fit_report expects str, got {type(text).__name__}")
+    if isinstance(budget, bool) or not isinstance(budget, int):
+        raise TypeError(
+            f"fit_report budget expects int, got {type(budget).__name__}"
+        )
+    if isinstance(head_ratio, bool) or not isinstance(head_ratio, (int, float)):
+        raise TypeError(
+            f"fit_report head_ratio expects a number, "
+            f"got {type(head_ratio).__name__}"
+        )
+    if budget < 1:
+        raise ValueError(f"fit_report budget must be >= 1, got {budget}")
+    if not 0 < head_ratio < 1:
+        raise ValueError(
+            f"fit_report head_ratio must be between 0 and 1, got {head_ratio}"
+        )
+
+    original_tokens = estimate_tokens(text)
+    if original_tokens <= budget:
+        return {
+            "text": text,
+            "original_tokens": original_tokens,
+            "fitted_tokens": original_tokens,
+            "truncated_tokens": 0,
+            "truncated": False,
+        }
+
+    marker_tokens = estimate_tokens(_fit_marker(original_tokens))
+    available = budget - marker_tokens
+    if available < 2:
+        raise ValueError(
+            f"fit_report budget {budget} is too small: the truncation "
+            f"marker alone costs {marker_tokens} tokens, leaving "
+            f"{available} for head and tail (need at least 2)"
+        )
+    head_target = min(int(available * head_ratio), available - 1)
+    head_target = max(head_target, 1)
+    tail_target = available - head_target
+
+    atoms = _ATOM_RE.findall(text)
+    atom_tokens = [estimate_tokens(atom) for atom in atoms]
+
+    def _take_from_start(target: int) -> int:
+        """Number of leading atoms worth at most ``target`` tokens."""
+        total = 0
+        count = 0
+        for tokens in atom_tokens:
+            if total > 0 and total + tokens > target:
+                break
+            total += tokens
+            count += 1
+        return count
+
+    def _take_from_end(target: int) -> int:
+        """Number of trailing atoms worth at most ``target`` tokens."""
+        total = 0
+        count = 0
+        for tokens in reversed(atom_tokens):
+            if total > 0 and total + tokens > target:
+                break
+            total += tokens
+            count += 1
+        return count
+
+    head_count = _take_from_start(head_target)
+    tail_count = _take_from_end(tail_target)
+    # Never take an empty head/tail when atoms exist: a single long
+    # word can exceed its target on its own, and an empty side would
+    # silently drop the head or the tail entirely. The trim loop below
+    # still guarantees the budget.
+    if atoms and head_count == 0:
+        head_count = 1
+    if atoms and tail_count == 0:
+        tail_count = 1
+    # Head and tail must not overlap.
+    if head_count + tail_count > len(atoms):
+        tail_count = max(0, len(atoms) - head_count)
+
+    def _build(head_n: int, tail_n: int) -> tuple:
+        head = "".join(atoms[:head_n]).rstrip()
+        tail = "".join(atoms[len(atoms) - tail_n :]).lstrip() if tail_n else ""
+        head_t = estimate_tokens(head)
+        tail_t = estimate_tokens(tail)
+        truncated = original_tokens - head_t - tail_t
+        result = head
+        if head and tail:
+            result += " "
+        result += _fit_marker(truncated)
+        if tail:
+            result += " " + tail
+        return result, head_t, tail_t, truncated
+
+    result, head_t, tail_t, truncated = _build(head_count, tail_count)
+    # Guarantee the budget: drop one token-bearing atom at a time
+    # (tail first, then head) until the result fits. Each drop cuts
+    # at least one token, and the marker alone always fits, so this
+    # terminates.
+    while estimate_tokens(result) > budget:
+        if tail_count > 0:
+            tail_count -= 1
+        elif head_count > 0:
+            head_count -= 1
+        else:
+            break
+        result, head_t, tail_t, truncated = _build(head_count, tail_count)
+
+    return {
+        "text": result,
+        "original_tokens": original_tokens,
+        "fitted_tokens": estimate_tokens(result),
+        "truncated_tokens": truncated,
+        "truncated": True,
+    }
+
+
+def fit_text(text: str, budget: int, head_ratio: float = 0.5) -> str:
+    """Truncate ``text`` to at most ``budget`` estimated tokens.
+
+    This is the ``"text"`` from :func:`fit_report`; see that function
+    for the exact rules. Text that already fits is returned unchanged.
+    """
+    return fit_report(text, budget, head_ratio=head_ratio)["text"]

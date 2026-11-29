@@ -26,6 +26,8 @@ python -m toolbox prompt "You are a {{role}}." --var role=translator  # You are 
 python -m toolbox prompt "{{role}}: {{text}}" --list-vars  # role / text (one per line)
 python -m toolbox redact "mail liu@example.com or call 13812345678"  # mail [EMAIL] or call [PHONE]
 python -m toolbox redact "key sk-abcdefghij1234567890" --report  # JSON: scrubbed text + counts
+python -m toolbox fit "long text ..." --budget 100  # head ... [truncated N tokens] ... tail
+python -m toolbox fit "long text ..." --budget 100 --report  # JSON: fitted text + token counts
 ```
 
 Or import the functions directly:
@@ -50,6 +52,7 @@ texttools.slugify("My First Post")   # 'my-first-post'
 | `cosine` | Cosine similarity of two vectors (`"1 2 3"` vs `"4 5 6"`); `--text` compares two texts by word frequency (ASCII words lowercased, each CJK char a token) |
 | `prompt` | Render a prompt template: fill `{{variable}}` placeholders with `--var name=value` (repeatable); a missing variable is an error naming every missing name; `--list-vars` prints the placeholders a template needs |
 | `redact` | Scrub a text before it goes into a model: emails → `[EMAIL]`, Chinese mobiles (11 digits, optional `+86`, 3-4-4 spacing) → `[PHONE]`, API-key shapes (`sk-`/`sk-proj-`, `ghp_`/`github_pat_`, `AKIA...`, `xox[baprs]-`, `api_key=`/`secret:`/`token=` values) → `[API_KEY]`; `--report` prints JSON with the scrubbed text and per-kind counts. Conservative: any 11-digit `1[3-9]` run counts as a phone; dates, versions and plain numbers are left alone |
+| `fit` | Truncate a long text to a token budget so it fits a context window: keeps the head and the tail, folds the middle behind a `... [truncated N tokens] ...` marker (N = tokens cut, marker cost counted in the budget), never splits a word or a CJK character; `--budget` (default 1000), `--head-ratio` (default 0.5) shifts room between head and tail, `--report` prints JSON with the fitted text and token counts. Text that already fits is returned unchanged |
 
 ## Roadmap
 

@@ -417,6 +417,130 @@ def test_cli_redact_and_report():
     assert report["counts"] == {"email": 0, "phone": 0, "api_key": 1}
 
 
+def test_fit_short_text_unchanged():
+    text = "hello world"
+    assert llmtools.fit_text(text, 100) == text
+    report = llmtools.fit_report(text, 100)
+    assert report == {
+        "text": text,
+        "original_tokens": llmtools.estimate_tokens(text),
+        "fitted_tokens": llmtools.estimate_tokens(text),
+        "truncated_tokens": 0,
+        "truncated": False,
+    }
+
+
+def test_fit_empty_text():
+    assert llmtools.fit_text("", 10) == ""
+    assert llmtools.fit_report("", 10)["truncated"] is False
+
+
+def test_fit_keeps_head_and_tail_within_budget():
+    words = [f"word{i}" for i in range(100)]
+    text = " ".join(words)
+    budget = 40
+    report = llmtools.fit_report(text, budget)
+    assert report["truncated"] is True
+    assert report["fitted_tokens"] <= budget
+    assert report["text"].startswith("word0 word1")
+    assert report["text"].endswith("word99")
+    assert "[truncated " in report["text"]
+    assert "tokens]" in report["text"]
+    # The marker reports exactly the tokens cut from the middle.
+    assert report["truncated_tokens"] == (
+        report["original_tokens"]
+        - llmtools.estimate_tokens(
+            report["text"].split("... [truncated")[0].rstrip()
+        )
+        - llmtools.estimate_tokens(
+            report["text"].split("tokens] ...")[1].lstrip()
+        )
+    )
+
+
+def test_fit_marker_count_matches_report():
+    text = " ".join(f"word{i}" for i in range(60))
+    report = llmtools.fit_report(text, 16)
+    import re
+
+    match = re.search(r"\[truncated (\d+) tokens\]", report["text"])
+    assert match is not None
+    assert int(match.group(1)) == report["truncated_tokens"]
+    assert report["fitted_tokens"] <= 16
+
+
+def test_fit_head_ratio_shifts_kept_text():
+    text = " ".join(f"w{i}" for i in range(80))
+    mostly_head = llmtools.fit_text(text, 20, head_ratio=0.8)
+    mostly_tail = llmtools.fit_text(text, 20, head_ratio=0.2)
+    head_words = lambda out: out.split("... [truncated")[0].split()
+    tail_words = lambda out: out.split("tokens] ...")[1].split()
+    assert len(head_words(mostly_head)) > len(head_words(mostly_tail))
+    assert len(tail_words(mostly_head)) < len(tail_words(mostly_tail))
+
+
+def test_fit_cjk_text_never_splits_characters():
+    text = "这是一个很长的中文句子" * 10
+    report = llmtools.fit_report(text, 40)
+    assert report["truncated"] is True
+    assert report["fitted_tokens"] <= 40
+    assert report["text"].startswith("这是一个很长的中文句子")
+    assert report["text"].endswith("这是一个很长的中文句子")
+    assert "[truncated " in report["text"]
+
+
+def test_fit_budget_validation():
+    text = " ".join(f"word{i}" for i in range(50))
+    for bad_budget in [0, -5, 10.5, True, "20"]:
+        try:
+            llmtools.fit_text(text, bad_budget)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(
+                f"expected TypeError/ValueError for budget={bad_budget!r}"
+            )
+    for bad_ratio in [0, 1, -0.5, 1.5, "0.5", None]:
+        try:
+            llmtools.fit_text(text, 20, head_ratio=bad_ratio)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(
+                f"expected TypeError/ValueError for head_ratio={bad_ratio!r}"
+            )
+    # Budget too small to hold the marker plus head and tail.
+    try:
+        llmtools.fit_text(text, 10)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for budget=10")
+    for bad in [42, None, ["x"]]:
+        try:
+            llmtools.fit_text(bad, 20)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"expected TypeError for fit_text({bad!r})")
+
+
+def test_cli_fit_and_report():
+    text = " ".join(f"word{i}" for i in range(50))
+    out = cli.run(["fit", text, "--budget", "40"])
+    assert out.startswith("word0 word1")
+    assert out.endswith("word49")
+    assert llmtools.estimate_tokens(out) <= 40
+    import json
+
+    report = json.loads(cli.run(["fit", text, "--budget", "40", "--report"]))
+    assert report["truncated"] is True
+    assert report["fitted_tokens"] <= 40
+    assert report["text"] == out
+    # Short text passes through unchanged.
+    assert cli.run(["fit", "hello world", "--budget", "20"]) == "hello world"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:
