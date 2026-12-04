@@ -2,7 +2,41 @@
 
 import base64
 import hashlib
+import json
 import re
+
+
+def format_json(
+    text: str, indent: int = 2, sort_keys: bool = False, minify: bool = False
+) -> str:
+    """Validate JSON text and return it pretty-printed (or minified).
+
+    Keys keep their input order unless sort_keys is set; non-ASCII text
+    (e.g. CJK) is kept as-is. Raises ValueError naming the exact line
+    and column when the input is not valid JSON.
+    """
+    if indent < 0:
+        raise ValueError(f"indent must be >= 0, got {indent}")
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from None
+    if minify:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":")
+        )
+    return json.dumps(value, ensure_ascii=False, indent=indent, sort_keys=sort_keys)
+
+
+def validate_json(text: str) -> bool:
+    """Return True when text parses as JSON, False otherwise."""
+    try:
+        json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return True
 
 
 def slugify(text: str, separator: str = "-") -> str:

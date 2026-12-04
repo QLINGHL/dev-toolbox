@@ -18,6 +18,10 @@ Commands:
     fit      "long text ..." --budget 100 -> head ... [truncated N tokens] ... tail
                                         (--head-ratio 0.7 keeps more of the head;
                                          --report for JSON + token counts)
+    jsonfmt  '{"a": 1}'              -> {"a": 1} (pretty-printed, indent 2)
+                                        (--file data.json reads a file, no arg reads stdin;
+                                         --minify compacts, --sort-keys orders keys,
+                                         --indent 4 changes the indent, --check only validates)
 """
 
 import argparse
@@ -146,7 +150,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="print JSON with the fitted text and token counts",
     )
 
+    p = sub.add_parser(
+        "jsonfmt",
+        help="validate and pretty-print JSON (from an argument, --file, or stdin)",
+    )
+    p.add_argument(
+        "text",
+        nargs="?",
+        default=None,
+        help="JSON text; omit to read stdin",
+    )
+    p.add_argument(
+        "--file",
+        metavar="PATH",
+        default=None,
+        help="read JSON from a file instead of the argument/stdin",
+    )
+    p.add_argument(
+        "--indent",
+        type=int,
+        default=2,
+        help="spaces per level when pretty-printing (default 2)",
+    )
+    p.add_argument(
+        "--minify",
+        action="store_true",
+        help="compact to one line instead of pretty-printing",
+    )
+    p.add_argument(
+        "--sort-keys",
+        action="store_true",
+        help="sort object keys alphabetically",
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="only validate, printing 'valid JSON' on success",
+    )
+
     return parser
+
+
+def _read_json_source(args) -> str:
+    """Return the JSON text for jsonfmt: --file wins over the argument,
+    and with neither, stdin is read. Argument and --file together is an error."""
+    if args.text is not None and args.file is not None:
+        raise ValueError("jsonfmt takes either JSON text or --file, not both")
+    if args.file is not None:
+        try:
+            with open(args.file, encoding="utf-8") as handle:
+                return handle.read()
+        except OSError as exc:
+            raise ValueError(f"jsonfmt cannot read {args.file!r}: {exc.strerror}") from None
+    if args.text is not None:
+        return args.text
+    return sys.stdin.read()
 
 
 def _parse_vars(pairs: list) -> dict:
@@ -240,11 +298,26 @@ def run(argv: list[str] | None = None) -> str:
         return llmtools.fit_text(
             args.text, args.budget, head_ratio=args.head_ratio
         )
+    if args.command == "jsonfmt":
+        text = _read_json_source(args)
+        if args.check:
+            texttools.format_json(text)  # raises ValueError on bad input
+            return "valid JSON"
+        return texttools.format_json(
+            text,
+            indent=args.indent,
+            sort_keys=args.sort_keys,
+            minify=args.minify,
+        )
     raise AssertionError(f"unhandled command: {args.command}")
 
 
 def main() -> None:
-    print(run(sys.argv[1:]))
+    try:
+        print(run(sys.argv[1:]))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":
