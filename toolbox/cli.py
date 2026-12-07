@@ -22,13 +22,22 @@ Commands:
                                         (--file data.json reads a file, no arg reads stdin;
                                          --minify compacts, --sort-keys orders keys,
                                          --indent 4 changes the indent, --check only validates)
+    timestamp 1700000000 --utc       -> 2023-11-14 22:13:20Z
+    timestamp "2023-11-14 22:13:20Z" -> 1700000000 (a date string converts back)
+    timestamp now                    -> current Unix timestamp (no arg means now)
+    password                         -> a random 16-char password (--length 24,
+                                        --no-symbols, --no-ambiguous to drop Il1O0)
+    urlparse https://example.com/p?a=1 -> scheme/host/port/path/query/fragment lines
+                                        (--json for a JSON object)
+    lines    a.txt b.txt             -> per-file "lines words chars path" rows + total
+                                        (--json for JSON with files + total)
 """
 
 import argparse
 import json
 import sys
 
-from toolbox import llmtools, texttools
+from toolbox import llmtools, systools, texttools
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -188,6 +197,89 @@ def build_parser() -> argparse.ArgumentParser:
         help="only validate, printing 'valid JSON' on success",
     )
 
+    p = sub.add_parser(
+        "timestamp",
+        help="convert between Unix timestamps and human dates "
+        "(no argument, or 'now', prints the current timestamp)",
+    )
+    p.add_argument(
+        "value",
+        nargs="?",
+        default=None,
+        help="a Unix timestamp (prints a date) or a date string "
+        "(prints a timestamp); omit, or pass 'now', for the current time",
+    )
+    p.add_argument(
+        "--utc",
+        action="store_true",
+        help="use UTC instead of local time",
+    )
+    p.add_argument(
+        "--format",
+        metavar="FMT",
+        default=None,
+        help="strftime format for timestamp -> date "
+        '(default "%Y-%m-%d %H:%M:%S", UTC adds a Z)',
+    )
+
+    p = sub.add_parser(
+        "password",
+        help="generate a strong random password (secrets module)",
+    )
+    p.add_argument(
+        "--length",
+        type=int,
+        default=16,
+        help="password length (default 16)",
+    )
+    p.add_argument(
+        "--no-symbols",
+        action="store_true",
+        help="leave symbols out",
+    )
+    p.add_argument(
+        "--no-digits",
+        action="store_true",
+        help="leave digits out",
+    )
+    p.add_argument(
+        "--no-lower",
+        action="store_true",
+        help="leave lowercase letters out",
+    )
+    p.add_argument(
+        "--no-upper",
+        action="store_true",
+        help="leave uppercase letters out",
+    )
+    p.add_argument(
+        "--no-ambiguous",
+        action="store_true",
+        help="leave easily confused characters out (Il1O0)",
+    )
+
+    p = sub.add_parser(
+        "urlparse",
+        help="break a URL into scheme, host, port, path, query and fragment",
+    )
+    p.add_argument("url")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the components as a JSON object instead of lines",
+    )
+
+    p = sub.add_parser(
+        "lines",
+        help="count lines / words / chars of one or more text files",
+    )
+    p.add_argument("paths", nargs="+", metavar="FILE")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print JSON with per-file counts and totals",
+    )
+
     return parser
 
 
@@ -235,6 +327,52 @@ def _parse_vector(text: str) -> list:
             f"cosine expects numbers, got {text!r} "
             "(use --text to compare texts)"
         ) from None
+
+
+def _timestamp_value(value: str | None, utc: bool, fmt: str | None) -> str:
+    """Resolve the timestamp command's value: None/'now' -> current time,
+    a number -> a date, a date string -> a Unix timestamp."""
+    if value is None or value == "now":
+        return str(systools.now_timestamp())
+    try:
+        number = float(value)
+    except ValueError:
+        return str(int(systools.parse_datetime_to_timestamp(value, utc=utc)))
+    try:
+        return systools.timestamp_to_iso(number, utc=utc, fmt=fmt)
+    except (OverflowError, OSError):
+        raise ValueError(f"timestamp out of range: {value!r}") from None
+
+
+def _format_url_parts(parts: dict) -> str:
+    """Render parsed URL components as 'key: value' lines, skipping
+    absent values; the query dict is shown as compact JSON."""
+    lines = []
+    for key in ("scheme", "host", "port", "path", "query", "fragment"):
+        value = parts[key]
+        if value is None or value == "" or value == {}:
+            continue
+        if key == "query":
+            value = json.dumps(value, ensure_ascii=False)
+        lines.append(f"{key}: {value}")
+    for key in ("username", "password"):
+        if key in parts:
+            lines.append(f"{key}: {parts[key]}")
+    return "\n".join(lines)
+
+
+def _format_line_counts(per_file: list, totals: dict) -> str:
+    """Render per-file 'lines words chars path' rows (wc style), plus a
+    total row when more than one file was counted."""
+    rows = [
+        f"{entry['lines']} {entry['words']} {entry['chars']} {entry['path']}"
+        for entry in per_file
+    ]
+    if len(per_file) > 1:
+        rows.append(
+            f"{totals['lines']} {totals['words']} {totals['chars']} total"
+        )
+    return "\n".join(rows)
 
 
 def run(argv: list[str] | None = None) -> str:
@@ -309,6 +447,31 @@ def run(argv: list[str] | None = None) -> str:
             sort_keys=args.sort_keys,
             minify=args.minify,
         )
+    if args.command == "timestamp":
+        return _timestamp_value(args.value, utc=args.utc, fmt=args.format)
+    if args.command == "password":
+        return systools.generate_password(
+            length=args.length,
+            symbols=not args.no_symbols,
+            digits=not args.no_digits,
+            lowercase=not args.no_lower,
+            uppercase=not args.no_upper,
+            exclude_ambiguous=args.no_ambiguous,
+        )
+    if args.command == "urlparse":
+        parts = systools.parse_url(args.url)
+        if args.json:
+            return json.dumps(parts, ensure_ascii=False, indent=2)
+        return _format_url_parts(parts)
+    if args.command == "lines":
+        per_file, totals = systools.count_files(args.paths)
+        if args.json:
+            return json.dumps(
+                {"files": per_file, "total": totals},
+                ensure_ascii=False,
+                indent=2,
+            )
+        return _format_line_counts(per_file, totals)
     raise AssertionError(f"unhandled command: {args.command}")
 
 

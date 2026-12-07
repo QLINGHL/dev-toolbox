@@ -33,6 +33,15 @@ echo '{"a": 1}' | python -m toolbox jsonfmt  # reads stdin when no argument
 python -m toolbox jsonfmt --file data.json --minify  # compact to one line
 python -m toolbox jsonfmt '{"b": 2, "a": 1}' --sort-keys  # keys in alphabetical order
 python -m toolbox jsonfmt '{"a": 1}' --check  # valid JSON (invalid input is an error naming line/column)
+python -m toolbox timestamp 1700000000 --utc  # 2023-11-14 22:13:20Z
+python -m toolbox timestamp "2023-11-14 22:13:20Z"  # 1700000000
+python -m toolbox timestamp now  # current Unix timestamp (no argument means now)
+python -m toolbox password  # a random 16-char password (mixes cases, digits, symbols)
+python -m toolbox password --length 24 --no-symbols --no-ambiguous
+python -m toolbox urlparse "https://user@example.com:8080/p?a=1#x"  # scheme/host/port/path/query/fragment lines
+python -m toolbox urlparse "https://example.com/p?a=1" --json  # the same as a JSON object
+python -m toolbox lines a.txt b.txt  # per-file "lines words chars path" rows + total
+python -m toolbox lines a.txt --json  # JSON with files + total
 ```
 
 Or import the functions directly:
@@ -59,13 +68,10 @@ texttools.slugify("My First Post")   # 'my-first-post'
 | `redact` | Scrub a text before it goes into a model: emails → `[EMAIL]`, Chinese mobiles (11 digits, optional `+86`, 3-4-4 spacing) → `[PHONE]`, API-key shapes (`sk-`/`sk-proj-`, `ghp_`/`github_pat_`, `AKIA...`, `xox[baprs]-`, `api_key=`/`secret:`/`token=` values) → `[API_KEY]`; `--report` prints JSON with the scrubbed text and per-kind counts. Conservative: any 11-digit `1[3-9]` run counts as a phone; dates, versions and plain numbers are left alone |
 | `fit` | Truncate a long text to a token budget so it fits a context window: keeps the head and the tail, folds the middle behind a `... [truncated N tokens] ...` marker (N = tokens cut, marker cost counted in the budget), never splits a word or a CJK character; `--budget` (default 1000), `--head-ratio` (default 0.5) shifts room between head and tail, `--report` prints JSON with the fitted text and token counts. Text that already fits is returned unchanged |
 | `jsonfmt` | Validate and pretty-print JSON from an argument, a `--file`, or stdin (no argument): default indent 2, `--indent N` changes it, `--minify` compacts to one line, `--sort-keys` orders keys alphabetically, `--check` only validates (prints `valid JSON`); non-ASCII text (e.g. CJK) is kept as-is. Invalid JSON is an error naming the exact line and column; a bad file path is an error too. Exit code 2 on error |
-
-## Roadmap
-
-- `urlparse` — break a URL into its components
-- `timestamp` — convert between Unix timestamps and human dates
-- `password` — generate a strong random password
-- `lines` — count lines / words / chars of files (with totals)
+| `timestamp` | Convert between Unix timestamps and human dates: a number prints a date (`--utc` for UTC, `--format` for a strftime format), a date string (ISO 8601, `YYYY/MM/DD HH:MM:SS`, `02 Jan 2024`) prints a timestamp, `now` or no argument prints the current timestamp; a date with an explicit timezone offset is honoured, a naive one is read as local time (or UTC with `--utc`) |
+| `password` | Generate a strong random password with the `secrets` module: default 16 characters mixing lowercase, uppercase, digits and symbols (at least one of each enabled class); `--length N` changes the length, `--no-symbols` / `--no-digits` / `--no-lower` / `--no-upper` drop a class, `--no-ambiguous` drops easily confused characters (`Il1O0`) |
+| `urlparse` | Break a URL into its components: prints `scheme` / `host` / `port` / `path` / `query` / `fragment` lines (plus `username` / `password` when present; a repeated query key becomes a list), or the same as a JSON object with `--json`; a URL without a scheme or host is an error |
+| `lines` | Count lines / words / chars of one or more text files, `wc`-style: one `lines words chars path` row per file plus a `total` row when there are several, or JSON (`files` + `total`) with `--json`; a missing or non-UTF-8 file is an error |
 
 ## Tests
 
