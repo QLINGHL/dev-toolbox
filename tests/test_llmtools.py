@@ -541,6 +541,185 @@ def test_cli_fit_and_report():
     assert cli.run(["fit", "hello world", "--budget", "20"]) == "hello world"
 
 
+def test_validate_valid_prompt_within_budget():
+    report = llmtools.validate_prompt(
+        "You are a {{role}}. Summarise: {{text}}",
+        {"role": "translator", "text": "hello world"},
+        budget=100,
+    )
+    assert report["valid"] is True
+    assert report["issues"] == []
+    assert report["variables"] == ["role", "text"]
+    assert report["rendered"] == "You are a translator. Summarise: hello world"
+    assert report["tokens"] == llmtools.estimate_tokens(report["rendered"])
+    assert report["over_budget"] is False
+    assert report["fit"] is None
+
+
+def test_validate_missing_variables_all_named():
+    report = llmtools.validate_prompt("{{a}} {{b}} {{c}}", {"b": "x"})
+    assert report["valid"] is False
+    assert report["missing"] == ["a", "c"]
+    assert report["rendered"] is None
+    assert report["tokens"] is None
+    assert report["issues"] == ["missing variable(s): a, c"]
+
+
+def test_validate_empty_values_are_invalid_but_zero_is_not():
+    report = llmtools.validate_prompt(
+        "{{a}} {{b}} {{c}} {{n}}",
+        {"a": "", "b": "   ", "c": None, "n": 0},
+    )
+    assert report["valid"] is False
+    assert report["empty"] == ["a", "b", "c"]
+    assert report["issues"] == ["empty variable(s): a, b, c"]
+
+
+def test_validate_unused_variables_warn_without_failing():
+    report = llmtools.validate_prompt("Hi {{name}}", {"name": "Li", "extra": 1})
+    assert report["valid"] is True
+    assert report["unused"] == ["extra"]
+    assert report["issues"] == []
+
+
+def test_validate_malformed_placeholders_are_unresolved():
+    report = llmtools.validate_prompt("use {{not-a-name}} and {{", {})
+    assert report["valid"] is False
+    assert report["unresolved"] == ["{{not-a-name}}", "{{"]
+    stray = llmtools.validate_prompt("a }} b", {})
+    assert stray["unresolved"] == ["}}"]
+
+
+def test_validate_placeholder_inside_value_is_unresolved():
+    report = llmtools.validate_prompt("{{x}}", {"x": "dear {{y}}"})
+    assert report["valid"] is False
+    assert report["unresolved"] == ["{{y}}"]
+
+
+def test_validate_over_budget_reports_fit():
+    text = " ".join(f"word{i}" for i in range(50))
+    report = llmtools.validate_prompt("{{text}}", {"text": text}, budget=40)
+    assert report["valid"] is False
+    assert report["over_budget"] is True
+    assert report["tokens"] > 40
+    assert report["fit"]["truncated"] is True
+    assert report["fit"]["fitted_tokens"] <= 40
+    assert "over budget 40" in report["issues"][0]
+
+
+def test_validate_tiny_budget_cannot_fit():
+    report = llmtools.validate_prompt("{{text}}", {"text": "hello world"}, budget=2)
+    assert report["valid"] is False
+    assert report["over_budget"] is True
+    assert report["fit"] is None
+    assert "too small to truncate" in report["issues"][0]
+
+
+def test_validate_no_budget_skips_budget_check():
+    report = llmtools.validate_prompt("{{text}}", {"text": "word " * 100})
+    assert report["valid"] is True
+    assert report["budget"] is None
+    assert report["over_budget"] is False
+
+
+def test_validate_collects_every_issue_at_once():
+    report = llmtools.validate_prompt(
+        "{{a}} {{b}} {{not-a-name}}", {"a": "  "}
+    )
+    assert report["valid"] is False
+    assert report["missing"] == ["b"]
+    assert report["empty"] == ["a"]
+    assert report["unresolved"] == ["{{not-a-name}}"]
+    assert len(report["issues"]) == 3
+
+
+def test_validate_bad_types_raise():
+    for template, variables, budget, error in [
+        (42, {}, None, TypeError),
+        ("{{x}}", "nope", None, TypeError),
+        ("{{x}}", {}, "100", TypeError),
+        ("{{x}}", {}, True, TypeError),
+        ("{{x}}", {}, 0, ValueError),
+    ]:
+        try:
+            llmtools.validate_prompt(template, variables, budget=budget)
+        except error:
+            pass
+        else:
+            raise AssertionError(
+                f"expected {error.__name__} for validate_prompt"
+                f"({template!r}, {variables!r}, budget={budget!r})"
+            )
+
+
+def test_cli_validate_valid_and_json():
+    out = cli.run(
+        ["validate", "You are a {{role}}.", "--var", "role=translator",
+         "--budget", "100"]
+    )
+    assert out == "valid: 1 variable(s), 7 tokens (budget 100)"
+    import json
+
+    report = json.loads(
+        cli.run(
+            ["validate", "--template", "Hi {{name}}",
+             "--vars", '{"name": "Li"}', "--json"]
+        )
+    )
+    assert report["valid"] is True
+    assert report["rendered"] == "Hi Li"
+
+
+def test_cli_validate_var_wins_over_vars_json():
+    out = cli.run(
+        ["validate", "Hi {{name}}", "--vars", '{"name": "Json"}',
+         "--var", "name=Var", "--json"]
+    )
+    import json
+
+    assert json.loads(out)["rendered"] == "Hi Var"
+
+
+def test_cli_validate_invalid_raises_with_report():
+    try:
+        cli.run(["validate", "Hi {{name}}, {{role}}", "--var", "name=Li"])
+    except cli.InvalidPromptError as exc:
+        assert str(exc) == "invalid:\n- missing variable(s): role"
+    else:
+        raise AssertionError("expected InvalidPromptError")
+    import json
+
+    try:
+        cli.run(["validate", "Hi {{name}}", "--json"])
+    except cli.InvalidPromptError as exc:
+        assert json.loads(str(exc))["missing"] == ["name"]
+    else:
+        raise AssertionError("expected InvalidPromptError")
+
+
+def test_cli_validate_argument_errors():
+    for bad in [
+        ["validate"],
+        ["validate", "{{x}}", "--template", "{{x}}"],
+        ["validate", "{{x}}", "--vars", "not json"],
+        ["validate", "{{x}}", "--vars", '["x"]'],
+        ["validate", "{{x}}", "--var", "no-equals"],
+    ]:
+        try:
+            cli.run(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
+
+
+def test_cli_validate_unused_warning_line():
+    out = cli.run(
+        ["validate", "Hi {{name}}", "--var", "name=Li", "--var", "extra=1"]
+    )
+    assert out.splitlines()[-1] == "warning: unused variable(s): extra"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:

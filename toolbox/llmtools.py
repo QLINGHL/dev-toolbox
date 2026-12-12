@@ -41,6 +41,14 @@ model's context window: it keeps the head and the tail, folds the
 middle away behind a ``... [truncated N tokens] ...`` marker, and
 never returns more tokens than the budget allows. ``fit_report``
 does the same and also returns the token counts.
+
+``validate_prompt`` is the pre-flight check for a stored template:
+every ``{{variable}}`` has a non-empty value, no ``{{...}}`` is left
+unresolved after rendering (including malformed placeholders and
+placeholders smuggled in through a value), and the rendered prompt
+fits a token budget. It reports instead of raising, so a caller can
+show every problem at once; when the prompt is over budget the
+report carries a ``fit_report`` showing how it could be truncated.
 """
 
 import json
@@ -712,3 +720,135 @@ def fit_text(text: str, budget: int, head_ratio: float = 0.5) -> str:
     for the exact rules. Text that already fits is returned unchanged.
     """
     return fit_report(text, budget, head_ratio=head_ratio)["text"]
+
+
+# Leftover brace constructs once well-formed placeholders are removed:
+# a malformed {{...}}, or a bare {{ / }} with no partner.
+_MALFORMED_BRACE_RE = re.compile(r"\{\{[^{}]*\}\}|\{\{|\}\}")
+
+
+def validate_prompt(template: str, variables=None, budget=None) -> dict:
+    """Check a prompt template before it is sent to a model.
+
+    Unlike :func:`render_prompt`, which raises on the first problem,
+    this collects every problem into a report so a template author
+    (or a CI gate) sees them all in one pass:
+
+    Returns a dict with:
+      * ``valid`` -- True only when there are no issues;
+      * ``variables`` -- placeholders the template needs, in
+        first-appearance order (see :func:`list_prompt_variables`);
+      * ``missing`` -- needed variables with no value supplied;
+      * ``empty`` -- supplied variables whose value is ``None`` or
+        blank/whitespace-only (``0`` and ``False`` are real values);
+      * ``unused`` -- supplied variables the template never uses.
+        Reported as a warning only: it does not make the prompt
+        invalid, matching ``render_prompt`` ignoring extra values;
+      * ``unresolved`` -- ``{{...}}`` constructs that would survive
+        into the sent prompt: malformed placeholders in the template
+        (``{{not-a-name}}``, a bare ``{{`` or ``}}`` -- there is no
+        brace escaping, so literal double braces count too) and
+        well-formed placeholders introduced by a variable *value*;
+      * ``rendered`` -- the rendered prompt, or ``None`` when a
+        variable is missing and it cannot be rendered;
+      * ``tokens`` -- :func:`estimate_tokens` of the rendered prompt,
+        or ``None`` when it could not be rendered;
+      * ``budget`` / ``over_budget`` -- the budget checked (``None``
+        when no budget was given) and whether ``tokens`` exceeds it;
+      * ``fit`` -- when over budget, the :func:`fit_report` for
+        truncating the rendered prompt into the budget, or ``None``
+        when the budget is too small to hold the truncation marker;
+      * ``issues`` -- one human-readable string per problem, empty
+        when ``valid`` is True.
+
+    Raises:
+        TypeError: if ``template`` is not a string, ``variables`` is
+            not a mapping, or ``budget`` is not an integer.
+        ValueError: if ``budget`` is given and smaller than 1.
+    """
+    if not isinstance(template, str):
+        raise TypeError(
+            f"validate_prompt expects str, got {type(template).__name__}"
+        )
+    if variables is None:
+        variables = {}
+    if not isinstance(variables, dict) and not hasattr(variables, "keys"):
+        raise TypeError(
+            f"validate_prompt variables expects a mapping, "
+            f"got {type(variables).__name__}"
+        )
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int):
+            raise TypeError(
+                f"validate_prompt budget expects int, "
+                f"got {type(budget).__name__}"
+            )
+        if budget < 1:
+            raise ValueError(
+                f"validate_prompt budget must be >= 1, got {budget}"
+            )
+
+    needed = list_prompt_variables(template)
+    missing = [name for name in needed if name not in variables]
+    empty = [
+        name
+        for name in needed
+        if name in variables
+        and (variables[name] is None or str(variables[name]).strip() == "")
+    ]
+    unused = [name for name in variables if name not in needed]
+
+    # Malformed braces: whatever {{ / }} remains after removing the
+    # well-formed placeholders. Values cannot hide these -- they are
+    # in the template itself, so they are checked even when a
+    # variable is missing and rendering is impossible.
+    without_placeholders = _PLACEHOLDER_RE.sub("", template)
+    unresolved = _MALFORMED_BRACE_RE.findall(without_placeholders)
+
+    rendered = None
+    tokens = None
+    over_budget = False
+    fit = None
+    if not missing:
+        rendered = render_prompt(template, variables)
+        # Any well-formed placeholder still present came from a
+        # value, not the template -- it would be sent unresolved.
+        for name in list_prompt_variables(rendered):
+            unresolved.append("{{" + name + "}}")
+        tokens = estimate_tokens(rendered)
+        if budget is not None and tokens > budget:
+            over_budget = True
+            try:
+                fit = fit_report(rendered, budget)
+            except ValueError:
+                fit = None
+
+    issues = []
+    if missing:
+        issues.append("missing variable(s): " + ", ".join(missing))
+    if empty:
+        issues.append("empty variable(s): " + ", ".join(empty))
+    if unresolved:
+        issues.append("unresolved placeholder(s): " + ", ".join(unresolved))
+    if over_budget:
+        issue = (
+            f"rendered prompt is {tokens} tokens, over budget {budget}"
+        )
+        if fit is None:
+            issue += " (budget too small to truncate into)"
+        issues.append(issue)
+
+    return {
+        "valid": not issues,
+        "variables": needed,
+        "missing": missing,
+        "empty": empty,
+        "unused": unused,
+        "unresolved": unresolved,
+        "rendered": rendered,
+        "tokens": tokens,
+        "budget": budget,
+        "over_budget": over_budget,
+        "fit": fit,
+        "issues": issues,
+    }

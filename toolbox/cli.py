@@ -18,6 +18,13 @@ Commands:
     fit      "long text ..." --budget 100 -> head ... [truncated N tokens] ... tail
                                         (--head-ratio 0.7 keeps more of the head;
                                          --report for JSON + token counts)
+    validate "You are a {{role}}." --var role=translator --budget 100
+                                        -> valid: 1 variable(s), 7 tokens (budget 100)
+                                        (--template TEXT instead of the argument,
+                                         --vars '{"role": "translator"}' as JSON,
+                                         --json for the full report;
+                                         an invalid prompt prints its issues
+                                         and exits 2, for CI gates)
     jsonfmt  '{"a": 1}'              -> {"a": 1} (pretty-printed, indent 2)
                                         (--file data.json reads a file, no arg reads stdin;
                                          --minify compacts, --sort-keys orders keys,
@@ -157,6 +164,53 @@ def build_parser() -> argparse.ArgumentParser:
         "--report",
         action="store_true",
         help="print JSON with the fitted text and token counts",
+    )
+
+    p = sub.add_parser(
+        "validate",
+        help="check a prompt template: every {{variable}} supplied and "
+        "non-empty, no unresolved {{...}}, rendered tokens within "
+        "--budget; an invalid prompt exits 2",
+    )
+    p.add_argument(
+        "template_arg",
+        nargs="?",
+        default=None,
+        metavar="TEMPLATE",
+        help='template text, e.g. "You are a {{role}}."',
+    )
+    p.add_argument(
+        "--template",
+        default=None,
+        metavar="TEXT",
+        help="template text (alternative to the positional argument)",
+    )
+    p.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="value for a placeholder (repeatable)",
+    )
+    p.add_argument(
+        "--vars",
+        dest="vars_json",
+        default=None,
+        metavar="JSON",
+        help='values as a JSON object, e.g. \'{"role": "translator"}\' '
+        "(--var entries win over --vars)",
+    )
+    p.add_argument(
+        "--budget",
+        type=int,
+        default=None,
+        help="max estimated tokens for the rendered prompt",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the full validation report as JSON",
     )
 
     p = sub.add_parser(
@@ -315,6 +369,58 @@ def _parse_vars(pairs: list) -> dict:
     return variables
 
 
+class InvalidPromptError(ValueError):
+    """A validate report that failed: the message is the formatted
+    report itself, so main() prints it to stdout (not as an error
+    line) and still exits 2 for CI gates."""
+
+
+def _validate_template(args) -> str:
+    """Resolve validate's template: positional argument or --template,
+    exactly one of them."""
+    if args.template_arg is not None and args.template is not None:
+        raise ValueError("validate takes either TEMPLATE or --template, not both")
+    template = args.template if args.template is not None else args.template_arg
+    if template is None:
+        raise ValueError("validate needs a template (TEMPLATE or --template TEXT)")
+    return template
+
+
+def _validate_variables(args) -> dict:
+    """Merge validate's --vars JSON object with --var NAME=VALUE pairs
+    (--var wins, as the more specific spelling)."""
+    variables = {}
+    if args.vars_json is not None:
+        try:
+            parsed = json.loads(args.vars_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--vars is not valid JSON: {exc.msg}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("--vars expects a JSON object of name -> value")
+        variables.update(parsed)
+    variables.update(_parse_vars(args.vars))
+    return variables
+
+
+def _format_validation(report: dict) -> str:
+    """Render a validate_prompt report as plain lines."""
+    if report["valid"]:
+        line = (
+            f"valid: {len(report['variables'])} variable(s), "
+            f"{report['tokens']} tokens"
+        )
+        if report["budget"] is not None:
+            line += f" (budget {report['budget']})"
+        lines = [line]
+    else:
+        lines = ["invalid:"] + [f"- {issue}" for issue in report["issues"]]
+    if report["unused"]:
+        lines.append(
+            "warning: unused variable(s): " + ", ".join(report["unused"])
+        )
+    return "\n".join(lines)
+
+
 def _parse_vector(text: str) -> list:
     """Parse "1 2 3" / "1,2,3" / "1, 2, 3" into a list of floats."""
     parts = text.replace(",", " ").split()
@@ -436,6 +542,19 @@ def run(argv: list[str] | None = None) -> str:
         return llmtools.fit_text(
             args.text, args.budget, head_ratio=args.head_ratio
         )
+    if args.command == "validate":
+        report = llmtools.validate_prompt(
+            _validate_template(args),
+            _validate_variables(args),
+            budget=args.budget,
+        )
+        if args.json:
+            output = json.dumps(report, ensure_ascii=False, indent=2)
+        else:
+            output = _format_validation(report)
+        if not report["valid"]:
+            raise InvalidPromptError(output)
+        return output
     if args.command == "jsonfmt":
         text = _read_json_source(args)
         if args.check:
@@ -478,6 +597,11 @@ def run(argv: list[str] | None = None) -> str:
 def main() -> None:
     try:
         print(run(sys.argv[1:]))
+    except InvalidPromptError as exc:
+        # The report is the output, not an error line -- but the
+        # exit code still says the prompt failed validation.
+        print(exc)
+        raise SystemExit(2) from None
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
