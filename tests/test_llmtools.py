@@ -720,6 +720,215 @@ def test_cli_validate_unused_warning_line():
     assert out.splitlines()[-1] == "warning: unused variable(s): extra"
 
 
+def test_check_passes_with_expected_and_no_forbidden():
+    report = llmtools.check_prompt(
+        "Answer in JSON about {{topic}}",
+        {"topic": "cats"},
+        expect=["JSON", "cats"],
+        forbid=["XML", "dogs"],
+    )
+    assert report["passed"] is True
+    assert report["issues"] == []
+    assert report["variables"] == ["topic"]
+    assert report["rendered"] == "Answer in JSON about cats"
+    assert report["tokens"] == llmtools.estimate_tokens(report["rendered"])
+    assert report["missing_keywords"] == []
+    assert report["forbidden_found"] == []
+
+
+def test_check_reports_missing_and_forbidden_together():
+    report = llmtools.check_prompt(
+        "Answer about {{topic}} in XML",
+        {"topic": "cats"},
+        expect=["JSON", "cats", "dogs"],
+        forbid=["XML", "YAML"],
+    )
+    assert report["passed"] is False
+    assert report["missing_keywords"] == ["JSON", "dogs"]
+    assert report["forbidden_found"] == ["XML"]
+    assert report["issues"] == [
+        "missing expected keyword(s): JSON, dogs",
+        "forbidden keyword(s) present: XML",
+    ]
+
+
+def test_check_case_insensitive_by_default_and_sensitive_on_request():
+    template = "Answer in JSON"
+    assert llmtools.check_prompt(template, expect=["json"])["passed"] is True
+    strict = llmtools.check_prompt(
+        template, expect=["json"], case_sensitive=True
+    )
+    assert strict["passed"] is False
+    assert strict["missing_keywords"] == ["json"]
+    assert strict["case_sensitive"] is True
+    # Forbidden matching follows the same mode.
+    assert llmtools.check_prompt(
+        template, forbid=["json"]
+    )["forbidden_found"] == ["json"]
+    assert llmtools.check_prompt(
+        template, forbid=["json"], case_sensitive=True
+    )["passed"] is True
+
+
+def test_check_substring_matching_covers_cjk_and_phrases():
+    report = llmtools.check_prompt(
+        "请用中文回答：{{question}}",
+        {"question": "什么是机器学习"},
+        expect=["中文回答", "机器学习"],
+        forbid=["英文回答"],
+    )
+    assert report["passed"] is True
+
+
+def test_check_missing_variable_cannot_render():
+    report = llmtools.check_prompt(
+        "Hi {{name}}, answer in JSON",
+        {},
+        expect=["JSON"],
+        forbid=["XML"],
+    )
+    assert report["passed"] is False
+    assert report["missing"] == ["name"]
+    assert report["rendered"] is None
+    assert report["tokens"] is None
+    # Nothing rendered: expected counts as missing, forbidden is
+    # not reported (there is no text to find it in), and the only
+    # issue named is the missing variable itself.
+    assert report["missing_keywords"] == ["JSON"]
+    assert report["forbidden_found"] == []
+    assert report["issues"] == ["missing variable(s): name"]
+
+
+def test_check_contradictory_keyword_never_passes():
+    present = llmtools.check_prompt(
+        "Answer in JSON", expect=["JSON"], forbid=["JSON"]
+    )
+    assert present["passed"] is False
+    assert present["contradictory"] == ["JSON"]
+    assert present["forbidden_found"] == ["JSON"]
+    absent = llmtools.check_prompt(
+        "Answer plainly", expect=["JSON"], forbid=["JSON"]
+    )
+    assert absent["passed"] is False
+    assert absent["missing_keywords"] == ["JSON"]
+    assert "both expected and forbidden" in absent["issues"][0]
+
+
+def test_check_no_keywords_and_deduplication():
+    bare = llmtools.check_prompt("Hi {{name}}", {"name": "Li"})
+    assert bare["passed"] is True
+    assert bare["expect"] == [] and bare["forbid"] == []
+    # A single string is one keyword, duplicates collapse in order.
+    report = llmtools.check_prompt(
+        "JSON JSON", expect="JSON", forbid=["XML", "XML", "YAML"]
+    )
+    assert report["passed"] is True
+    assert report["expect"] == ["JSON"]
+    assert report["forbid"] == ["XML", "YAML"]
+
+
+def test_check_bad_types_raise():
+    for kwargs, error in [
+        ({"expect": [""]}, ValueError),
+        ({"expect": ["   "]}, ValueError),
+        ({"forbid": [42]}, TypeError),
+        ({"expect": 42}, TypeError),
+    ]:
+        try:
+            llmtools.check_prompt("Hi", **kwargs)
+        except error:
+            pass
+        else:
+            raise AssertionError(
+                f"expected {error.__name__} for check_prompt({kwargs!r})"
+            )
+    for template, variables in [(42, {}), ("{{x}}", "nope")]:
+        try:
+            llmtools.check_prompt(template, variables)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(
+                f"expected TypeError for check_prompt({template!r})"
+            )
+
+
+def test_cli_check_pass_and_json():
+    out = cli.run(
+        ["check", "Answer in JSON: {{q}}", "--var", "q=hi",
+         "--expect", "JSON", "--forbid", "XML"]
+    )
+    assert out == (
+        "pass: 1 variable(s), 6 tokens, "
+        "1 expected / 1 forbidden keyword(s) checked"
+    )
+    import json
+
+    report = json.loads(
+        cli.run(
+            ["check", "--template", "Hi {{name}}",
+             "--vars", '{"name": "Li"}', "--expect", "li", "--json"]
+        )
+    )
+    assert report["passed"] is True
+    assert report["rendered"] == "Hi Li"
+    assert report["tokens"] == 2
+
+
+def test_cli_check_failure_raises_with_report():
+    try:
+        cli.run(
+            ["check", "Answer: {{q}}", "--var", "q=hi",
+             "--expect", "JSON", "--forbid", "hi"]
+        )
+    except cli.InvalidPromptError as exc:
+        assert str(exc) == (
+            "fail:\n"
+            "- missing expected keyword(s): JSON\n"
+            "- forbidden keyword(s) present: hi"
+        )
+    else:
+        raise AssertionError("expected InvalidPromptError")
+    import json
+
+    try:
+        cli.run(["check", "Hi {{name}}", "--expect", "JSON", "--json"])
+    except cli.InvalidPromptError as exc:
+        report = json.loads(str(exc))
+        assert report["passed"] is False
+        assert report["missing"] == ["name"]
+    else:
+        raise AssertionError("expected InvalidPromptError")
+
+
+def test_cli_check_case_sensitive_and_argument_errors():
+    # Default matching ignores case; --case-sensitive does not.
+    assert cli.run(
+        ["check", "Answer in JSON", "--expect", "json"]
+    ).startswith("pass:")
+    try:
+        cli.run(
+            ["check", "Answer in JSON", "--expect", "json",
+             "--case-sensitive"]
+        )
+    except cli.InvalidPromptError:
+        pass
+    else:
+        raise AssertionError("expected InvalidPromptError")
+    for bad in [
+        ["check"],
+        ["check", "{{x}}", "--template", "{{x}}"],
+        ["check", "{{x}}", "--vars", "not json"],
+        ["check", "{{x}}", "--expect", ""],
+    ]:
+        try:
+            cli.run(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:

@@ -25,6 +25,15 @@ Commands:
                                          --json for the full report;
                                          an invalid prompt prints its issues
                                          and exits 2, for CI gates)
+    check    "Answer in JSON: {{q}}" --var q=hi --expect JSON --forbid XML
+                                        -> pass: 1 variable(s), 6 tokens,
+                                           1 expected / 1 forbidden keyword(s) checked
+                                        (--template/--vars as in validate;
+                                         --expect/--forbid repeatable,
+                                         matching is case-insensitive unless
+                                         --case-sensitive; --json for the
+                                         full report; a failed check prints
+                                         its issues and exits 2)
     jsonfmt  '{"a": 1}'              -> {"a": 1} (pretty-printed, indent 2)
                                         (--file data.json reads a file, no arg reads stdin;
                                          --minify compacts, --sort-keys orders keys,
@@ -214,6 +223,69 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = sub.add_parser(
+        "check",
+        help="render a prompt template and assert on its content: "
+        "every --expect keyword present, no --forbid keyword present; "
+        "a failed check exits 2",
+    )
+    p.add_argument(
+        "template_arg",
+        nargs="?",
+        default=None,
+        metavar="TEMPLATE",
+        help='template text, e.g. "Answer in JSON: {{question}}"',
+    )
+    p.add_argument(
+        "--template",
+        default=None,
+        metavar="TEXT",
+        help="template text (alternative to the positional argument)",
+    )
+    p.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="value for a placeholder (repeatable)",
+    )
+    p.add_argument(
+        "--vars",
+        dest="vars_json",
+        default=None,
+        metavar="JSON",
+        help='values as a JSON object, e.g. \'{"question": "hi"}\' '
+        "(--var entries win over --vars)",
+    )
+    p.add_argument(
+        "--expect",
+        action="append",
+        default=[],
+        metavar="KEYWORD",
+        help="keyword that must appear in the rendered prompt "
+        "(repeatable)",
+    )
+    p.add_argument(
+        "--forbid",
+        action="append",
+        default=[],
+        metavar="KEYWORD",
+        help="keyword that must not appear in the rendered prompt "
+        "(repeatable)",
+    )
+    p.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="match keywords case-sensitively "
+        "(default: case-insensitive)",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the full check report as JSON",
+    )
+
+    p = sub.add_parser(
         "jsonfmt",
         help="validate and pretty-print JSON (from an argument, --file, or stdin)",
     )
@@ -370,25 +442,29 @@ def _parse_vars(pairs: list) -> dict:
 
 
 class InvalidPromptError(ValueError):
-    """A validate report that failed: the message is the formatted
-    report itself, so main() prints it to stdout (not as an error
-    line) and still exits 2 for CI gates."""
+    """A validate/check report that failed: the message is the
+    formatted report itself, so main() prints it to stdout (not as
+    an error line) and still exits 2 for CI gates."""
 
 
 def _validate_template(args) -> str:
-    """Resolve validate's template: positional argument or --template,
-    exactly one of them."""
+    """Resolve a validate/check template: positional argument or
+    --template, exactly one of them."""
     if args.template_arg is not None and args.template is not None:
-        raise ValueError("validate takes either TEMPLATE or --template, not both")
+        raise ValueError(
+            f"{args.command} takes either TEMPLATE or --template, not both"
+        )
     template = args.template if args.template is not None else args.template_arg
     if template is None:
-        raise ValueError("validate needs a template (TEMPLATE or --template TEXT)")
+        raise ValueError(
+            f"{args.command} needs a template (TEMPLATE or --template TEXT)"
+        )
     return template
 
 
 def _validate_variables(args) -> dict:
-    """Merge validate's --vars JSON object with --var NAME=VALUE pairs
-    (--var wins, as the more specific spelling)."""
+    """Merge a validate/check --vars JSON object with --var
+    NAME=VALUE pairs (--var wins, as the more specific spelling)."""
     variables = {}
     if args.vars_json is not None:
         try:
@@ -419,6 +495,20 @@ def _format_validation(report: dict) -> str:
             "warning: unused variable(s): " + ", ".join(report["unused"])
         )
     return "\n".join(lines)
+
+
+def _format_check(report: dict) -> str:
+    """Render a check_prompt report as plain lines."""
+    if report["passed"]:
+        return (
+            f"pass: {len(report['variables'])} variable(s), "
+            f"{report['tokens']} tokens, "
+            f"{len(report['expect'])} expected / "
+            f"{len(report['forbid'])} forbidden keyword(s) checked"
+        )
+    return "\n".join(
+        ["fail:"] + [f"- {issue}" for issue in report["issues"]]
+    )
 
 
 def _parse_vector(text: str) -> list:
@@ -553,6 +643,21 @@ def run(argv: list[str] | None = None) -> str:
         else:
             output = _format_validation(report)
         if not report["valid"]:
+            raise InvalidPromptError(output)
+        return output
+    if args.command == "check":
+        report = llmtools.check_prompt(
+            _validate_template(args),
+            _validate_variables(args),
+            expect=args.expect,
+            forbid=args.forbid,
+            case_sensitive=args.case_sensitive,
+        )
+        if args.json:
+            output = json.dumps(report, ensure_ascii=False, indent=2)
+        else:
+            output = _format_check(report)
+        if not report["passed"]:
             raise InvalidPromptError(output)
         return output
     if args.command == "jsonfmt":

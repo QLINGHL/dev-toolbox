@@ -49,6 +49,12 @@ placeholders smuggled in through a value), and the rendered prompt
 fits a token budget. It reports instead of raising, so a caller can
 show every problem at once; when the prompt is over budget the
 report carries a ``fit_report`` showing how it could be truncated.
+
+``check_prompt`` is the content counterpart: it renders the template
+and asserts that expected keywords are present and forbidden ones
+are absent -- a cheap regression test for a stored prompt, so an
+edit that drops the output-format instruction (or lets a banned
+phrase back in) fails loudly instead of reaching the model.
 """
 
 import json
@@ -850,5 +856,159 @@ def validate_prompt(template: str, variables=None, budget=None) -> dict:
         "budget": budget,
         "over_budget": over_budget,
         "fit": fit,
+        "issues": issues,
+    }
+
+
+def _keyword_list(keywords, name: str) -> list:
+    """Normalise an expect/forbid argument to a deduplicated list.
+
+    ``None`` means no keywords; a single string is one keyword (not
+    an iterable of characters); anything else must be an iterable of
+    non-empty strings. Order is first appearance, so reports read in
+    the order the caller wrote the assertions.
+    """
+    if keywords is None:
+        return []
+    if isinstance(keywords, str):
+        keywords = [keywords]
+    try:
+        items = list(keywords)
+    except TypeError:
+        raise TypeError(
+            f"check_prompt {name} expects a string or an iterable of "
+            f"strings, got {type(keywords).__name__}"
+        ) from None
+    result = []
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"check_prompt {name} expects strings, "
+                f"got {type(item).__name__}"
+            )
+        if not item.strip():
+            raise ValueError(
+                f"check_prompt {name} keywords must not be empty"
+            )
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def check_prompt(template: str, variables=None, expect=None, forbid=None,
+                 case_sensitive: bool = False) -> dict:
+    """Render a prompt template and assert on its content.
+
+    Where :func:`validate_prompt` checks the template is well-formed
+    (variables supplied, nothing unresolved, within budget), this
+    checks the *rendered text says what it must*: every ``expect``
+    keyword present, no ``forbid`` keyword present. It is a cheap
+    regression test for a stored prompt -- an edit that drops the
+    "answer in JSON" instruction or lets a banned phrase back in
+    fails here instead of reaching the model.
+
+    Matching is substring, not word-boundary, so CJK keywords and
+    phrases work the same as single English words. It is
+    case-insensitive by default (``"JSON"`` matches ``"json"``);
+    pass ``case_sensitive=True`` when case is part of the assertion.
+    A keyword listed in both ``expect`` and ``forbid`` can never
+    pass and is reported as contradictory rather than silently
+    counted on one side.
+
+    Returns a dict with:
+      * ``passed`` -- True only when there are no issues;
+      * ``variables`` -- placeholders the template needs, in
+        first-appearance order (see :func:`list_prompt_variables`);
+      * ``missing`` -- needed variables with no value supplied;
+        when any are missing the template cannot be rendered, so
+        ``rendered`` / ``tokens`` are ``None``, every expected
+        keyword counts as missing, and no forbidden keyword is
+        reported (there is no text to find it in);
+      * ``rendered`` -- the rendered prompt, or ``None``;
+      * ``tokens`` -- :func:`estimate_tokens` of the rendered
+        prompt, or ``None`` when it could not be rendered;
+      * ``expect`` / ``forbid`` -- the deduplicated keyword lists
+        actually checked;
+      * ``missing_keywords`` -- expected keywords not found;
+      * ``forbidden_found`` -- forbidden keywords found;
+      * ``contradictory`` -- keywords in both lists;
+      * ``case_sensitive`` -- the matching mode used;
+      * ``issues`` -- one human-readable string per problem, empty
+        when ``passed`` is True.
+
+    Raises:
+        TypeError: if ``template`` is not a string, ``variables``
+            is not a mapping, or ``expect`` / ``forbid`` is not a
+            string or an iterable of strings.
+        ValueError: if a keyword is empty or whitespace-only (it
+            would match everywhere and assert nothing).
+    """
+    if not isinstance(template, str):
+        raise TypeError(
+            f"check_prompt expects str, got {type(template).__name__}"
+        )
+    if variables is None:
+        variables = {}
+    if not isinstance(variables, dict) and not hasattr(variables, "keys"):
+        raise TypeError(
+            f"check_prompt variables expects a mapping, "
+            f"got {type(variables).__name__}"
+        )
+    expected = _keyword_list(expect, "expect")
+    forbidden = _keyword_list(forbid, "forbid")
+    contradictory = [word for word in expected if word in forbidden]
+
+    needed = list_prompt_variables(template)
+    missing = [name for name in needed if name not in variables]
+
+    rendered = None
+    tokens = None
+    missing_keywords = list(expected)
+    forbidden_found = []
+    if not missing:
+        rendered = render_prompt(template, variables)
+        tokens = estimate_tokens(rendered)
+        haystack = rendered if case_sensitive else rendered.casefold()
+
+        def _present(keyword: str) -> bool:
+            needle = keyword if case_sensitive else keyword.casefold()
+            return needle in haystack
+
+        missing_keywords = [
+            word for word in expected if not _present(word)
+        ]
+        forbidden_found = [
+            word for word in forbidden if _present(word)
+        ]
+
+    issues = []
+    if missing:
+        issues.append("missing variable(s): " + ", ".join(missing))
+    if contradictory:
+        issues.append(
+            "keyword(s) both expected and forbidden: "
+            + ", ".join(contradictory)
+        )
+    if missing_keywords and not missing:
+        issues.append(
+            "missing expected keyword(s): " + ", ".join(missing_keywords)
+        )
+    if forbidden_found:
+        issues.append(
+            "forbidden keyword(s) present: " + ", ".join(forbidden_found)
+        )
+
+    return {
+        "passed": not issues,
+        "variables": needed,
+        "missing": missing,
+        "rendered": rendered,
+        "tokens": tokens,
+        "expect": expected,
+        "forbid": forbidden,
+        "missing_keywords": missing_keywords,
+        "forbidden_found": forbidden_found,
+        "contradictory": contradictory,
+        "case_sensitive": bool(case_sensitive),
         "issues": issues,
     }
