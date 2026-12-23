@@ -55,6 +55,14 @@ and asserts that expected keywords are present and forbidden ones
 are absent -- a cheap regression test for a stored prompt, so an
 edit that drops the output-format instruction (or lets a banned
 phrase back in) fails loudly instead of reaching the model.
+
+``validate_schema`` checks the model's structured output itself
+against a mini schema (field types, ``required``, ``enum``, numeric
+ranges, string lengths, nested objects and array items), reporting
+pass/fail per field with every violation at once -- the gate between
+"the model returned something JSON-shaped" and "the rest of the
+program can trust it". ``validate_output`` runs ``extract_json``
+first, so prose or a ```json fence around the payload is fine.
 """
 
 import json
@@ -1012,3 +1020,442 @@ def check_prompt(template: str, variables=None, expect=None, forbid=None,
         "case_sensitive": bool(case_sensitive),
         "issues": issues,
     }
+
+
+_SCHEMA_TYPES = (
+    "string", "integer", "number", "boolean",
+    "object", "array", "null", "any",
+)
+_SCHEMA_KEYS = {
+    "type", "required", "properties", "additional_properties",
+    "items", "enum", "minimum", "maximum",
+    "min_length", "max_length", "min_items", "max_items",
+}
+
+
+def _json_type_name(value) -> str:
+    """The schema type name of a parsed JSON value. ``bool`` is
+    checked before ``int``: in Python ``True`` is an ``int``, but in
+    JSON ``true`` is not a number and must not pass as one."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    return type(value).__name__
+
+
+def _type_matches(value, type_name: str) -> bool:
+    if type_name == "any":
+        return True
+    if type_name == "number":
+        # An integer is a valid number; a boolean is not.
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return _json_type_name(value) == type_name
+
+
+def _check_schema(schema, path: str) -> None:
+    """Reject a malformed schema loudly, naming where it is wrong.
+
+    A typo'd key (``requried``) or a constraint that cannot apply to
+    the declared type must fail here, not silently check nothing --
+    a gate that quietly passes everything is worse than no gate.
+    """
+    where = f"invalid schema at {path}"
+    if not isinstance(schema, dict):
+        raise ValueError(
+            f"{where}: schema must be an object, "
+            f"got {_json_type_name(schema)}"
+        )
+    unknown = sorted(set(schema) - _SCHEMA_KEYS)
+    if unknown:
+        raise ValueError(
+            f"{where}: unknown key(s): {', '.join(unknown)} "
+            f"(allowed: {', '.join(sorted(_SCHEMA_KEYS))})"
+        )
+    types = schema.get("type")
+    if types is not None:
+        if isinstance(types, str):
+            types = [types]
+        if (
+            not isinstance(types, list)
+            or not types
+            or any(not isinstance(t, str) for t in types)
+        ):
+            raise ValueError(
+                f"{where}: 'type' must be a type name or a "
+                "non-empty list of type names"
+            )
+        bad = [t for t in types if t not in _SCHEMA_TYPES]
+        if bad:
+            raise ValueError(
+                f"{where}: unknown type(s): {', '.join(bad)} "
+                f"(allowed: {', '.join(_SCHEMA_TYPES)})"
+            )
+        if len(set(types)) != len(types):
+            raise ValueError(f"{where}: 'type' lists a type twice")
+    declared = set(types) if types else None
+
+    def _applies(key, kinds):
+        if key in schema and declared is not None and not (
+            declared & kinds or "any" in declared
+        ):
+            raise ValueError(
+                f"{where}: '{key}' does not apply to type "
+                f"{'/'.join(sorted(declared))}"
+            )
+
+    _applies("minimum", {"integer", "number"})
+    _applies("maximum", {"integer", "number"})
+    _applies("min_length", {"string"})
+    _applies("max_length", {"string"})
+    _applies("min_items", {"array"})
+    _applies("max_items", {"array"})
+    _applies("items", {"array"})
+    _applies("properties", {"object"})
+    _applies("required", {"object"})
+    _applies("additional_properties", {"object"})
+
+    for key in ("minimum", "maximum"):
+        if key in schema and not _type_matches(schema[key], "number"):
+            raise ValueError(f"{where}: '{key}' must be a number")
+    if (
+        "minimum" in schema
+        and "maximum" in schema
+        and schema["minimum"] > schema["maximum"]
+    ):
+        raise ValueError(
+            f"{where}: minimum {schema['minimum']} is greater "
+            f"than maximum {schema['maximum']}"
+        )
+    for low, high in (("min_length", "max_length"),
+                      ("min_items", "max_items")):
+        for key in (low, high):
+            if key in schema and (
+                isinstance(schema[key], bool)
+                or not isinstance(schema[key], int)
+                or schema[key] < 0
+            ):
+                raise ValueError(
+                    f"{where}: '{key}' must be a non-negative integer"
+                )
+        if low in schema and high in schema and schema[low] > schema[high]:
+            raise ValueError(
+                f"{where}: {low} {schema[low]} is greater "
+                f"than {high} {schema[high]}"
+            )
+    if "enum" in schema and (
+        not isinstance(schema["enum"], list) or not schema["enum"]
+    ):
+        raise ValueError(f"{where}: 'enum' must be a non-empty list")
+    if "required" in schema:
+        required = schema["required"]
+        if not isinstance(required, list) or any(
+            not isinstance(name, str) or not name for name in required
+        ):
+            raise ValueError(
+                f"{where}: 'required' must be a list of field names"
+            )
+        if len(set(required)) != len(required):
+            raise ValueError(f"{where}: 'required' lists a field twice")
+    if "additional_properties" in schema and not isinstance(
+        schema["additional_properties"], bool
+    ):
+        raise ValueError(
+            f"{where}: 'additional_properties' must be true or false"
+        )
+    if "properties" in schema:
+        if not isinstance(schema["properties"], dict):
+            raise ValueError(
+                f"{where}: 'properties' must be an object of "
+                "field name -> schema"
+            )
+        for name, subschema in schema["properties"].items():
+            _check_schema(subschema, f"{path}.properties.{name}")
+    if "items" in schema:
+        _check_schema(schema["items"], f"{path}.items")
+
+
+def _enum_contains(options, value) -> bool:
+    """Enum membership, type-sensitive where JSON is: ``true`` does
+    not match ``1`` even though Python says ``True == 1``."""
+    for option in options:
+        if isinstance(option, bool) != isinstance(value, bool):
+            continue
+        if option == value:
+            return True
+    return False
+
+
+def _validate_value(value, schema, path: str, fields: list) -> list:
+    """Validate one value, appending a per-field entry to ``fields``
+    (parent before children) and returning this subtree's issues as
+    ``"path: message"`` strings. A container whose child failed
+    fails too, naming the child, so the field list never shows a
+    passing parent over a failing child."""
+    entry = {"field": path, "status": "pass", "issues": []}
+    fields.append(entry)
+    own = []    # violations of this value itself
+    child_issues = []
+
+    types = schema.get("type")
+    if types is not None:
+        if isinstance(types, str):
+            types = [types]
+        if not any(_type_matches(value, t) for t in types):
+            own.append(
+                f"expected {' or '.join(types)}, "
+                f"got {_json_type_name(value)}"
+            )
+            # Nothing else can be meaningfully checked on a value
+            # of the wrong kind; one clear issue beats a cascade.
+            entry["status"] = "fail"
+            entry["issues"] = own
+            return [f"{path}: {issue}" for issue in own]
+
+    if "enum" in schema and not _enum_contains(schema["enum"], value):
+        own.append(
+            "value "
+            + json.dumps(value, ensure_ascii=False)
+            + " is not one of "
+            + json.dumps(schema["enum"], ensure_ascii=False)
+        )
+    if "minimum" in schema or "maximum" in schema:
+        if not _type_matches(value, "number"):
+            own.append(
+                f"expected a number to check the range, "
+                f"got {_json_type_name(value)}"
+            )
+        else:
+            if "minimum" in schema and value < schema["minimum"]:
+                own.append(
+                    f"value {value} is below minimum {schema['minimum']}"
+                )
+            if "maximum" in schema and value > schema["maximum"]:
+                own.append(
+                    f"value {value} is above maximum {schema['maximum']}"
+                )
+    if "min_length" in schema or "max_length" in schema:
+        if not isinstance(value, str):
+            own.append(
+                f"expected a string to check the length, "
+                f"got {_json_type_name(value)}"
+            )
+        else:
+            if "min_length" in schema and len(value) < schema["min_length"]:
+                own.append(
+                    f"length {len(value)} is below "
+                    f"min_length {schema['min_length']}"
+                )
+            if "max_length" in schema and len(value) > schema["max_length"]:
+                own.append(
+                    f"length {len(value)} is above "
+                    f"max_length {schema['max_length']}"
+                )
+    if "min_items" in schema or "max_items" in schema or "items" in schema:
+        if not isinstance(value, list):
+            own.append(
+                f"expected an array, got {_json_type_name(value)}"
+            )
+        else:
+            if "min_items" in schema and len(value) < schema["min_items"]:
+                own.append(
+                    f"{len(value)} item(s), below "
+                    f"min_items {schema['min_items']}"
+                )
+            if "max_items" in schema and len(value) > schema["max_items"]:
+                own.append(
+                    f"{len(value)} item(s), above "
+                    f"max_items {schema['max_items']}"
+                )
+            if "items" in schema:
+                for index, item in enumerate(value):
+                    child_issues += _validate_value(
+                        item, schema["items"], f"{path}[{index}]", fields
+                    )
+    if (
+        "properties" in schema
+        or "required" in schema
+        or "additional_properties" in schema
+    ):
+        if not isinstance(value, dict):
+            own.append(
+                f"expected an object, got {_json_type_name(value)}"
+            )
+        else:
+            properties = schema.get("properties", {})
+            for name in schema.get("required", []):
+                if name not in value:
+                    missing_path = (
+                        name if path == "$" else f"{path}.{name}"
+                    )
+                    fields.append({
+                        "field": missing_path,
+                        "status": "fail",
+                        "issues": ["required field is missing"],
+                    })
+                    child_issues.append(
+                        f"{missing_path}: required field is missing"
+                    )
+            for name, subschema in properties.items():
+                if name in value:
+                    child_path = (
+                        name if path == "$" else f"{path}.{name}"
+                    )
+                    child_issues += _validate_value(
+                        value[name], subschema, child_path, fields
+                    )
+            for name in value:
+                if name in properties:
+                    continue
+                child_path = name if path == "$" else f"{path}.{name}"
+                if schema.get("additional_properties") is False:
+                    fields.append({
+                        "field": child_path,
+                        "status": "fail",
+                        "issues": ["unexpected field "
+                                   "(additional_properties is false)"],
+                    })
+                    child_issues.append(
+                        f"{child_path}: unexpected field "
+                        "(additional_properties is false)"
+                    )
+                else:
+                    # Present but unconstrained: still listed, so
+                    # the report covers every field the model sent.
+                    fields.append({
+                        "field": child_path,
+                        "status": "pass",
+                        "issues": [],
+                    })
+
+    if child_issues:
+        failed = []
+        for issue in child_issues:
+            child = issue.split(": ", 1)[0]
+            if child not in failed:
+                failed.append(child)
+        own.append(
+            "contains invalid field(s): " + ", ".join(failed)
+        )
+    entry["issues"] = own
+    entry["status"] = "fail" if own else "pass"
+    return [f"{path}: {issue}" for issue in own] + child_issues
+
+
+def validate_schema(data, schema) -> dict:
+    """Validate parsed JSON ``data`` against a mini ``schema``.
+
+    The schema is a deliberately small, JSON-Schema-flavoured subset
+    -- enough to gate a model's structured output, nothing more:
+
+    .. code-block:: json
+
+        {"type": "object",
+         "required": ["name", "age"],
+         "additional_properties": false,
+         "properties": {
+           "name": {"type": "string", "min_length": 1, "max_length": 50},
+           "age":  {"type": "integer", "minimum": 0, "maximum": 150},
+           "role": {"type": "string", "enum": ["admin", "user"]},
+           "tags": {"type": "array", "items": {"type": "string"}},
+           "nick": {"type": ["string", "null"]}}}
+
+    Types are ``string`` / ``integer`` / ``number`` / ``boolean`` /
+    ``object`` / ``array`` / ``null`` / ``any`` (a list allows any
+    of them; an integer counts as a number, a boolean never does).
+    ``minimum``/``maximum`` are inclusive, lengths count characters,
+    objects and arrays nest through ``properties`` / ``items``, and
+    ``additional_properties: false`` rejects fields the schema does
+    not name. Every violation is collected, not just the first.
+
+    Returns a dict with ``valid``, ``fields`` (one
+    ``{field, status, issues}`` entry per field checked, dotted
+    paths for nesting, ``tags[0]`` for items, a container failing
+    when a child does), ``issues`` (every violation as
+    ``"path: message"``), ``checked`` (the field count) and
+    ``data`` (the value that was checked).
+
+    Raises:
+        TypeError: if ``schema`` is not a dict.
+        ValueError: if the schema itself is malformed (unknown key
+            or type, a constraint that cannot apply to the declared
+            type, ``minimum`` above ``maximum``, ...). A bad schema
+            is a programming error, never a passing report.
+    """
+    if not isinstance(schema, dict):
+        raise TypeError(
+            f"validate_schema schema expects dict, "
+            f"got {type(schema).__name__}"
+        )
+    _check_schema(schema, "schema")
+    fields = []
+    issues = _validate_value(data, schema, "$", fields)
+    # The root entry only earns its place when the root itself is
+    # the value being judged (a scalar/array root, or a root-level
+    # violation); over an object's fields it would just be noise,
+    # and its rollup issue would duplicate the children's.
+    root = fields[0]
+    if len(fields) > 1 and all(
+        issue.startswith("contains invalid field(s):")
+        for issue in root["issues"]
+    ):
+        fields.pop(0)
+        issues = [
+            issue for issue in issues
+            if not issue.startswith("$: contains invalid field(s):")
+        ]
+    return {
+        "valid": not issues,
+        "fields": fields,
+        "issues": issues,
+        "checked": len(fields),
+        "data": data,
+    }
+
+
+def validate_output(text: str, schema) -> dict:
+    """Validate raw model ``text`` against ``schema``.
+
+    The JSON payload is pulled out of the text first (see
+    :func:`extract_json`), so prose, a ```json fence, or both around
+    it are fine. Text with no valid JSON object/array at all is a
+    failed report (``data`` is ``None``), not an exception -- for a
+    CI gate that is exactly the failure it exists to catch. A
+    malformed schema still raises, as in :func:`validate_schema`.
+    """
+    if not isinstance(text, str):
+        raise TypeError(
+            f"validate_output expects str, got {type(text).__name__}"
+        )
+    if not isinstance(schema, dict):
+        raise TypeError(
+            f"validate_output schema expects dict, "
+            f"got {type(schema).__name__}"
+        )
+    _check_schema(schema, "schema")
+    try:
+        data = extract_json(text)
+    except ValueError:
+        issue = "no valid JSON object or array found in text"
+        return {
+            "valid": False,
+            "fields": [{
+                "field": "$",
+                "status": "fail",
+                "issues": [issue],
+            }],
+            "issues": [f"$: {issue}"],
+            "checked": 1,
+            "data": None,
+        }
+    return validate_schema(data, schema)

@@ -34,6 +34,15 @@ Commands:
                                          --case-sensitive; --json for the
                                          full report; a failed check prints
                                          its issues and exits 2)
+    schema   --schema '{"type": "object", "required": ["name"],
+                        "properties": {"name": {"type": "string"}}}'
+             --file out.txt             -> valid: 1 field(s) checked, one
+                                           pass/fail line per field; the JSON
+                                           is extracted from prose/fences
+                                           first (argument, --file, or stdin;
+                                           --schema-file reads the schema
+                                           from a file; --json for the full
+                                           report; invalid output exits 2)
     jsonfmt  '{"a": 1}'              -> {"a": 1} (pretty-printed, indent 2)
                                         (--file data.json reads a file, no arg reads stdin;
                                          --minify compacts, --sort-keys orders keys,
@@ -286,6 +295,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = sub.add_parser(
+        "schema",
+        help="validate a model's structured output against a mini "
+        "schema (types, required, enum, ranges, lengths); the JSON "
+        "is extracted from surrounding prose/fences first; "
+        "invalid output exits 2",
+    )
+    p.add_argument(
+        "text",
+        nargs="?",
+        default=None,
+        help="model output text; omit to read stdin",
+    )
+    p.add_argument(
+        "--file",
+        metavar="PATH",
+        default=None,
+        help="read the model output from a file instead of the "
+        "argument/stdin",
+    )
+    p.add_argument(
+        "--schema",
+        metavar="JSON",
+        default=None,
+        help="the mini schema as JSON, e.g. "
+        '\'{"type": "object", "required": ["name"], '
+        '"properties": {"name": {"type": "string"}}}\'',
+    )
+    p.add_argument(
+        "--schema-file",
+        metavar="PATH",
+        default=None,
+        help="read the mini schema JSON from a file",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the full validation report as JSON",
+    )
+
+    p = sub.add_parser(
         "jsonfmt",
         help="validate and pretty-print JSON (from an argument, --file, or stdin)",
     )
@@ -410,16 +459,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _read_json_source(args) -> str:
-    """Return the JSON text for jsonfmt: --file wins over the argument,
-    and with neither, stdin is read. Argument and --file together is an error."""
+    """Return the input text for jsonfmt/schema: the argument, or
+    --file, or stdin with neither. Argument and --file together is
+    an error."""
     if args.text is not None and args.file is not None:
-        raise ValueError("jsonfmt takes either JSON text or --file, not both")
+        raise ValueError(
+            f"{args.command} takes either text or --file, not both"
+        )
     if args.file is not None:
         try:
             with open(args.file, encoding="utf-8") as handle:
                 return handle.read()
         except OSError as exc:
-            raise ValueError(f"jsonfmt cannot read {args.file!r}: {exc.strerror}") from None
+            raise ValueError(
+                f"{args.command} cannot read {args.file!r}: "
+                f"{exc.strerror}"
+            ) from None
     if args.text is not None:
         return args.text
     return sys.stdin.read()
@@ -494,6 +549,60 @@ def _format_validation(report: dict) -> str:
         lines.append(
             "warning: unused variable(s): " + ", ".join(report["unused"])
         )
+    return "\n".join(lines)
+
+
+def _load_schema(args) -> dict:
+    """Resolve the schema command's mini schema: exactly one of
+    --schema JSON or --schema-file PATH, parsed as a JSON object.
+    Whether the schema itself is well-formed is llmtools' call."""
+    if args.schema is not None and args.schema_file is not None:
+        raise ValueError(
+            "schema takes either --schema or --schema-file, not both"
+        )
+    if args.schema_file is not None:
+        try:
+            with open(args.schema_file, encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise ValueError(
+                f"schema cannot read {args.schema_file!r}: "
+                f"{exc.strerror}"
+            ) from None
+    elif args.schema is not None:
+        text = args.schema
+    else:
+        raise ValueError(
+            "schema needs a mini schema (--schema JSON or "
+            "--schema-file PATH)"
+        )
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"--schema is not valid JSON: {exc.msg} "
+            f"(line {exc.lineno}, column {exc.colno})"
+        ) from None
+    if not isinstance(parsed, dict):
+        raise ValueError("--schema expects a JSON object")
+    return parsed
+
+
+def _format_schema(report: dict) -> str:
+    """Render a validate_output report: a summary line, then one
+    pass/fail line per field with its violations."""
+    if report["valid"]:
+        lines = [f"valid: {report['checked']} field(s) checked"]
+    else:
+        lines = [
+            f"invalid: {len(report['issues'])} issue(s) in "
+            f"{report['checked']} field(s) checked"
+        ]
+    for field in report["fields"]:
+        line = f"- {field['status']}: {field['field']}"
+        if field["issues"]:
+            line += ": " + "; ".join(field["issues"])
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -658,6 +767,17 @@ def run(argv: list[str] | None = None) -> str:
         else:
             output = _format_check(report)
         if not report["passed"]:
+            raise InvalidPromptError(output)
+        return output
+    if args.command == "schema":
+        report = llmtools.validate_output(
+            _read_json_source(args), _load_schema(args)
+        )
+        if args.json:
+            output = json.dumps(report, ensure_ascii=False, indent=2)
+        else:
+            output = _format_schema(report)
+        if not report["valid"]:
             raise InvalidPromptError(output)
         return output
     if args.command == "jsonfmt":
